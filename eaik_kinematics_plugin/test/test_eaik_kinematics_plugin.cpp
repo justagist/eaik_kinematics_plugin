@@ -22,11 +22,13 @@
 #include <moveit/kinematics_base/kinematics_base.hpp>
 #include <moveit/robot_model/robot_model.hpp>
 #include <moveit/robot_state/robot_state.hpp>
+#include <moveit/robot_state/cartesian_interpolator.hpp>
 #include <moveit/utils/robot_model_test_utils.hpp>
 #else
 #include <moveit/kinematics_base/kinematics_base.h>
 #include <moveit/robot_model/robot_model.h>
 #include <moveit/robot_state/robot_state.h>
+#include <moveit/robot_state/cartesian_interpolator.h>
 #include <moveit/utils/robot_model_test_utils.h>
 #endif
 
@@ -202,6 +204,199 @@ TEST_F(EAIKFanucTest, SolvesPosesAtTheWristSingularity)
     MoveItErrorCodes error_code;
     ASSERT_TRUE(solver_->getPositionIK(tf2::toMsg(target), getRandomConfiguration(), solution, error_code));
     expectReaches(solution, target, kSingularPoseTolerance);
+  }
+}
+
+TEST_F(EAIKFanucTest, SeedIsPreservedAtWristSingularity)
+{
+  for (const double middle : { 0.0, M_PI, -M_PI })
+  {
+    auto q = regular_q_;
+    q[4] = middle;
+    ASSERT_TRUE(jmg_->satisfiesPositionBounds(q.data()));
+    for (double turn : { 0.0, -2.0 * M_PI })
+    {
+      auto seed = q;
+      seed[5] += turn;
+      ASSERT_TRUE(jmg_->satisfiesPositionBounds(seed.data()));
+      const auto target = getTipTransform(seed);
+      std::vector<double> solution;
+      MoveItErrorCodes error;
+      ASSERT_TRUE(solver_->searchPositionIK(tf2::toMsg(target), seed, 0.0,
+                                           std::vector<double>(6, 1e-5), solution, error));
+      EXPECT_EQ(error.val, MoveItErrorCodes::SUCCESS);
+      expectReaches(solution, target, kSingularPoseTolerance);
+      EXPECT_TRUE(isSameConfiguration(solution, seed));
+    }
+  }
+}
+
+TEST_F(EAIKFanucTest, CartesianRotationAlongWristSingularity)
+{
+  for (const double middle : { 0.0, M_PI, -M_PI })
+  {
+    auto seed = regular_q_;
+    seed[4] = middle;
+    auto end_q = seed;
+    end_q[5] += 0.2;
+    const auto start = getTipTransform(seed);
+    const auto end = getTipTransform(end_q);
+    // Fanuc tool0 is on axis 6: this is a true fixed-position Cartesian rotation.
+    ASSERT_LT((end.translation() - start.translation()).norm(), 1e-9);
+    const Eigen::Quaterniond a(start.linear()), b(end.linear());
+    for (int step = 1; step <= 50; ++step)
+    {
+      SCOPED_TRACE(step);
+      const double t = step / 50.0;
+      Eigen::Isometry3d target = Eigen::Isometry3d::Identity();
+      target.translation() = (1.0 - t) * start.translation() + t * end.translation();
+      target.linear() = a.slerp(t, b).toRotationMatrix();
+      std::vector<double> solution;
+      MoveItErrorCodes error;
+      ASSERT_TRUE(solver_->searchPositionIK(tf2::toMsg(target), seed, 0.0,
+                                           std::vector<double>(6, 0.02), solution, error));
+      expectReaches(solution, target, kSingularPoseTolerance);
+      for (std::size_t j = 0; j < seed.size(); ++j)
+        EXPECT_LE(jmg_->getActiveJointModels()[j]->distance(&seed[j], &solution[j]), 0.02 + 1e-12);
+      EXPECT_NEAR(solution[3] - seed[3], (middle == 0.0 ? 1.0 : -1.0) * 0.002, 1e-5);
+      EXPECT_NEAR(solution[5] - seed[5], 0.002, 1e-5);
+      seed = solution;
+    }
+  }
+}
+
+TEST_F(EAIKFanucTest, MoveItCartesianInterpolatorCompletesSingularRotation)
+{
+  robot_model_->setKinematicsAllocators({ { "manipulator", [solver = solver_](const moveit::core::JointModelGroup*) {
+                                            return solver;
+                                          } } });
+  auto q = regular_q_;
+  q[4] = 0.0;
+  auto end_q = q;
+  end_q[5] += 0.2;
+  moveit::core::RobotState start(robot_model_);
+  start.setToDefaultValues();
+  start.setJointGroupPositions(jmg_, q);
+  start.updateLinkTransforms();
+  const auto target = getTipTransform(end_q);
+  const Eigen::Isometry3d world_target = start.getGlobalLinkTransform("base_link") * target;
+  std::vector<moveit::core::RobotStatePtr> path;
+  moveit::core::JumpThreshold jump;
+  jump.revolute = 0.02;
+  const double fraction = moveit::core::CartesianInterpolator::computeCartesianPath(
+      &start, jmg_, path, robot_model_->getLinkModel(tip_), world_target, true,
+      moveit::core::MaxEEFStep(0.005, 0.004), jump);
+  ASSERT_NEAR(fraction, 1.0, 1e-12);
+  ASSERT_GT(path.size(), 1u);
+  std::vector<double> previous = q;
+  for (const auto& state : path)
+  {
+    std::vector<double> actual;
+    state->copyJointGroupPositions(jmg_, actual);
+    EXPECT_TRUE(jmg_->satisfiesPositionBounds(actual.data()));
+    for (std::size_t j = 0; j < actual.size(); ++j)
+      EXPECT_LE(jmg_->getActiveJointModels()[j]->distance(&previous[j], &actual[j]), 0.02 + 1e-12);
+    previous = actual;
+  }
+  expectReaches(previous, target, kSingularPoseTolerance);
+}
+
+TEST_F(EAIKFanucTest, CartesianSamplesCrossWristSingularity)
+{
+  for (double direction : { 1.0, -1.0 })
+  {
+    auto q = regular_q_;
+    q[4] = -0.05 * direction;
+    auto seed = q;
+    for (int step = 0; step <= 50; ++step)
+    {
+      SCOPED_TRACE(step);
+      q[4] = direction * (step - 25) * 0.002;
+      const auto target = getTipTransform(q);
+      std::vector<double> solution;
+      MoveItErrorCodes error;
+      ASSERT_TRUE(solver_->searchPositionIK(tf2::toMsg(target), seed, 0.0,
+                                           std::vector<double>(6, 0.02), solution, error));
+      expectReaches(solution, target, kSingularPoseTolerance);
+      for (std::size_t j = 0; j < seed.size(); ++j)
+      {
+        EXPECT_LE(jmg_->getActiveJointModels()[j]->distance(&seed[j], &solution[j]), 0.02 + 1e-12);
+        EXPECT_NEAR(solution[j], q[j], 1e-5);
+      }
+      seed = solution;
+    }
+  }
+}
+
+TEST_F(EAIKFanucTest, SingularFamilyHonoursAsymmetricConsistencyLimits)
+{
+  auto seed = regular_q_;
+  seed[4] = 0.0;
+  auto q = seed;
+  q[5] += 0.1;
+  const auto target = getTipTransform(q);
+  std::vector<double> limits(6, 1e-5), solution;
+  limits[3] = 0.02;
+  limits[5] = 0.09;
+  MoveItErrorCodes error;
+  ASSERT_TRUE(solver_->searchPositionIK(tf2::toMsg(target), seed, 0.0, limits, solution, error));
+  expectReaches(solution, target, kSingularPoseTolerance);
+  EXPECT_NEAR(solution[3], seed[3] + 0.02, 1e-6);
+  EXPECT_NEAR(solution[5], seed[5] + 0.08, 1e-6);
+  limits[5] = 0.07;
+  EXPECT_FALSE(solver_->searchPositionIK(tf2::toMsg(target), seed, 0.0, limits, solution, error));
+  EXPECT_EQ(error.val, MoveItErrorCodes::NO_IK_SOLUTION);
+}
+
+TEST_F(EAIKFanucTest, SingularFamilyCanUseJointLimitBoundary)
+{
+  auto seed = regular_q_;
+  seed[4] = 0.0;
+  const auto& bounds = jmg_->getActiveJointModels()[3]->getVariableBounds().front();
+  seed[3] = bounds.max_position_ - 0.01;
+  auto q = seed;
+  q[5] += 0.1;
+  const auto target = getTipTransform(q);
+  std::vector<double> solution;
+  MoveItErrorCodes error;
+  ASSERT_TRUE(solver_->searchPositionIK(tf2::toMsg(target), seed, 0.0,
+                                       std::vector<double>(6, 0.15), solution, error));
+  expectReaches(solution, target, kSingularPoseTolerance);
+  EXPECT_NEAR(solution[3], bounds.max_position_, 1e-6);
+  EXPECT_NEAR(solution[5], seed[5] + 0.09, 1e-6);
+}
+
+TEST_F(EAIKFanucTest, SingularFamilyOffersAlternativesToCallback)
+{
+  auto seed = regular_q_;
+  seed[4] = 0.0;
+  const auto target = getTipTransform(seed);
+  std::vector<double> solution;
+  MoveItErrorCodes error;
+  const auto callback = [&](const geometry_msgs::msg::Pose&, const std::vector<double>& q, MoveItErrorCodes& e) {
+    e.val = q[3] > seed[3] + 0.04 ? MoveItErrorCodes::SUCCESS : MoveItErrorCodes::GOAL_IN_COLLISION;
+  };
+  ASSERT_TRUE(solver_->searchPositionIK(tf2::toMsg(target), seed, 0.0,
+                                       std::vector<double>(6, 0.05), solution, callback, error));
+  expectReaches(solution, target, kSingularPoseTolerance);
+  EXPECT_GT(solution[3], seed[3] + 0.04);
+  EXPECT_LE(std::abs(solution[5] - seed[5]), 0.05 + 1e-12);
+}
+
+TEST_F(EAIKFanucTest, NearSingularPoseRetainsItsNonzeroMiddleAngle)
+{
+  auto q = regular_q_;
+  for (double middle : { -1e-5, -1e-6, 1e-6, 1e-5 })
+  {
+    q[4] = middle;
+    const auto target = getTipTransform(q);
+    std::vector<double> solution;
+    MoveItErrorCodes error;
+    ASSERT_TRUE(solver_->searchPositionIK(tf2::toMsg(target), q, 0.0,
+                                         std::vector<double>(6, 0.02), solution, error));
+    expectReaches(solution, target, kSingularPoseTolerance);
+    EXPECT_NEAR(solution[4], middle, 1e-7);
+    EXPECT_GT(std::abs(solution[4]), std::abs(middle) * 0.5);
   }
 }
 
