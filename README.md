@@ -78,11 +78,13 @@ The parameters are in `robot_description_kinematics.<group>`.
   not iterate.
 - EAIK also returns least-squares solutions for poses that are out of reach. The plugin keeps only
   the solutions whose forward kinematics are within the tolerances.
-- At a singular configuration, the solutions are a continuous set and EAIK returns one of them.
-  For example, with joint 5 of a spherical-wrist arm at 0, only the sum of joints 4 and 6 is
-  fixed, and EAIK sets joint 4 to 0. The solution can then be far from the seed in these two
-  joints, and a search with consistency limits can fail. A Cartesian path that stays at such a
-  configuration can thus stop or jump.
+- At a spherical-wrist singularity, the plugin projects the seed onto the continuous family
+  of solutions for joints 4 and 6, within joint and consistency limits. It also offers the
+  feasible segment endpoints and EAIK's original candidates to the callback. The multi-solution
+  API returns finite representatives, not the entire infinite family. This improves Cartesian
+  continuity but cannot guarantee a continuous solution for every path or arbitrary callback.
+  Other singularities are unchanged. Seed-distance ties are resolved by squared joint distance
+  when singular-family candidates are available.
 - `getPositionFK()` uses the EAIK model, and supports the tip frame only. This model is the one that
   the IK solves, so FK and IK agree.
 - `return_approximate_solution` is not used.
