@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <EAIK.h>
@@ -144,6 +145,11 @@ private:
   /// @return The values; empty if no value is within the limits.
   static std::vector<double> getValuesWithinLimits(const moveit::core::JointModel& joint, double value);
 
+  // Original (not EAIK-remodelled) axes and tip rotation; populated only at initialize().
+  Eigen::MatrixXd axes_;
+  Eigen::Matrix3d tip_rotation_ = Eigen::Matrix3d::Identity();
+  // Middle wrist angle and sign of axis 6 relative to axis 4.
+  std::vector<std::pair<double, int>> wrist_singularities_;
   std::unique_ptr<EAIK::Robot> robot_;
   std::vector<const moveit::core::JointModel*> joints_;
   std::vector<std::string> joint_names_;
