@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "eaik_kinematics_plugin.hpp"
+#include "singular_wrist_projection.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -108,6 +109,7 @@ bool EAIKKinematicsPlugin::initialize(const rclcpp::Node::SharedPtr& node, const
   robot_.reset();
   joint_names_.clear();
   link_names_.clear();
+  wrist_singularities_.clear();
   if (tip_frames.size() != 1)
   {
     RCLCPP_ERROR(getLogger(), "Group '%s': EAIK supports exactly one tip frame, but %zu were given", group_name.c_str(),
@@ -180,6 +182,28 @@ bool EAIKKinematicsPlugin::initialize(const rclcpp::Node::SharedPtr& node, const
   const Eigen::Isometry3d tip_frame = base_inverse * state.getGlobalLinkTransform(tip_link);
   p.col(joints_.size()) = tip_frame.translation() - previous_origin;
   const Eigen::Matrix3d tip_rotation = tip_frame.linear();
+  axes_ = h;
+  tip_rotation_ = tip_rotation;
+  if (joints_.size() == 6)
+  {
+    constexpr double axis_tol = 1e-10;
+    const Eigen::Vector3d h4 = h.col(3), h5 = h.col(4), h6 = h.col(5);
+    const Eigen::Vector3d from = h6 - h5 * h5.dot(h6);
+    if (from.norm() > axis_tol)
+    {
+      for (int sign : { 1, -1 })
+      {
+        const Eigen::Vector3d to = sign * h4 - h5 * h5.dot(sign * h4);
+        const double q5 = std::atan2(h5.dot(from.cross(to)), from.dot(to));
+        const Eigen::Matrix3d r5 = Eigen::AngleAxisd(q5, h5).toRotationMatrix();
+        // Parallel axes are insufficient: the two axis lines must coincide.
+        const Eigen::Vector3d offset = p.col(4) + r5 * p.col(5);
+        if ((r5 * h6 - sign * h4).norm() <= axis_tol &&
+            h4.cross(offset).norm() <= axis_tol * std::max(1.0, offset.norm()))
+          wrist_singularities_.emplace_back(q5, sign);
+      }
+    }
+  }
 
   // A chain of 4 or more parallel axes moves in a plane and is redundant. EAIK does not reject it: with
   // 4 joints it recurses until the stack overflows, which no exception handler can catch.
@@ -390,7 +414,12 @@ EAIKKinematicsPlugin::computeSolutions(const geometry_msgs::msg::Pose& ik_pose,
                                        const std::vector<double>& ik_seed_state,
                                        const std::vector<double>& consistency_limits) const
 {
+  if (!std::all_of(ik_seed_state.begin(), ik_seed_state.end(), [](double v) { return std::isfinite(v); }) ||
+      !std::all_of(consistency_limits.begin(), consistency_limits.end(), [](double v) { return v >= 0.0; }))
+    return {};
   const IKS::Homogeneous_T target = toTransform(ik_pose);
+  if (!target.allFinite())
+    return {};
   IKS::IK_Solution eaik_solutions;
   try
   {
@@ -406,24 +435,80 @@ EAIKKinematicsPlugin::computeSolutions(const geometry_msgs::msg::Pose& ik_pose,
     return {};
   }
 
-  std::vector<std::pair<double, std::vector<double>>> sorted;
-  for (const std::vector<double>& q : eaik_solutions.Q)
+  // Do this before pose and joint-limit filtering: the arbitrary representative
+  // can be outside the limits even though its continuous family is feasible.
+  std::vector<std::vector<double>> candidates = std::move(eaik_solutions.Q);
+  const std::size_t discrete_count = candidates.size();
+  if (!wrist_singularities_.empty())
   {
-    if (!std::all_of(q.begin(), q.end(), [](double value) { return std::isfinite(value); }))
+    const auto interval = [&](std::size_t i) {
+      const auto& bounds = joints_[i]->getVariableBounds().front();
+      const double limit = consistency_limits.empty() ? std::numeric_limits<double>::infinity() :
+                                                       consistency_limits[i];
+      const double seed = bounds.position_bounded_ ? ik_seed_state[i] :
+                                                    std::remainder(ik_seed_state[i], detail::kTau);
+      return std::make_pair(seed, detail::effectiveInterval(seed, bounds.min_position_, bounds.max_position_,
+                                                            !bounds.position_bounded_, limit));
+    };
+    const auto [s4, i4] = interval(3);
+    const auto [s6, i6] = interval(5);
+    const Eigen::Vector3d h4 = axes_.col(3), h5 = axes_.col(4), h6 = axes_.col(5);
+    const Eigen::Vector3d normal = h4.unitOrthogonal();
+    const Eigen::Matrix3d r06 = target.topLeftCorner<3, 3>() * tip_rotation_.transpose();
+    for (std::size_t index = 0; index < discrete_count; ++index)
     {
-      continue;
+      // Copy: appending to candidates can invalidate references into it.
+      const std::vector<double> q = candidates[index];
+      if (q.size() != 6 || !std::all_of(q.begin(), q.end(), [](double v) { return std::isfinite(v); }))
+        continue;
+      for (const auto& [q5, sign] : wrist_singularities_)
+      {
+        // SP4 may return an angle O(sqrt(epsilon)) away from an exact singularity.
+        // A wider angle gate alone is NOT sufficient to identify a free joint.
+        if (std::abs(std::remainder(q[4] - q5, detail::kTau)) > 1e-6)
+          continue;
+        Eigen::Matrix3d r03 = Eigen::Matrix3d::Identity();
+        for (std::size_t i = 0; i < 3; ++i)
+          r03 *= Eigen::AngleAxisd(q[i], Eigen::Vector3d(axes_.col(i))).toRotationMatrix();
+        const Eigen::Matrix3d r36 = r03.transpose() * r06;
+        // Test the TARGET, not just the possibly noisy q5 returned by EAIK.
+        if ((r36 * h6 - sign * h4).norm() > 1e-9)
+          continue;
+        const Eigen::Matrix3d r5 = Eigen::AngleAxisd(q5, h5).toRotationMatrix();
+        const Eigen::Vector3d rotated = r36 * r5.transpose() * normal;
+        const double c = std::atan2(h4.dot(normal.cross(rotated)), normal.dot(rotated));
+        for (const auto& pair : detail::projectFamily(c, sign, s4, s6, i4, i6))
+        {
+          auto candidate = q;
+          candidate[3] = pair[0];
+          candidate[4] = q5;
+          candidate[5] = pair[1];
+          candidates.push_back(std::move(candidate));
+        }
+      }
     }
-
-    // EAIK also returns least-squares solutions when the pose is out of reach, so only solutions whose forward
-    // kinematics reach the target are kept.
+  }
+  const bool expanded = candidates.size() != discrete_count;
+  const auto reaches = [&](const std::vector<double>& q) {
     const IKS::Homogeneous_T reached = robot_->fwdkin(q);
+    if (!reached.allFinite())
+      return false;
     const double position_error = (reached.topRightCorner<3, 1>() - target.topRightCorner<3, 1>()).norm();
     const Eigen::AngleAxisd rotation_error(
         Eigen::Matrix3d(reached.topLeftCorner<3, 3>().transpose() * target.topLeftCorner<3, 3>()));
-    if (position_error > params_.position_tolerance || rotation_error.angle() > params_.orientation_tolerance)
-    {
+    return position_error <= params_.position_tolerance && rotation_error.angle() <= params_.orientation_tolerance;
+  };
+
+  std::vector<std::pair<double, std::vector<double>>> sorted;
+  for (const std::vector<double>& q : candidates)
+  {
+    if (q.size() != joints_.size() ||
+        !std::all_of(q.begin(), q.end(), [](double value) { return std::isfinite(value); }))
       continue;
-    }
+
+    // EAIK can return least-squares solutions; retain only pose-accurate candidates.
+    if (!reaches(q))
+      continue;
 
     std::vector<std::vector<double>> combinations(1);
     for (std::size_t i = 0; i < joints_.size() && !combinations.empty(); ++i)
@@ -433,7 +518,8 @@ EAIKKinematicsPlugin::computeSolutions(const geometry_msgs::msg::Pose& ik_pose,
       {
         values.erase(std::remove_if(values.begin(), values.end(),
                                     [&](double value) {
-                                      return joints_[i]->distance(&value, &ik_seed_state[i]) > consistency_limits[i];
+                                      return joints_[i]->distance(&value, &ik_seed_state[i]) >
+                                             consistency_limits[i] + detail::kProjectionEpsilon;
                                     }),
                      values.end());
       }
@@ -452,6 +538,9 @@ EAIKKinematicsPlugin::computeSolutions(const geometry_msgs::msg::Pose& ik_pose,
 
     for (std::vector<double>& combination : combinations)
     {
+      // Recheck the actual returned vector, including any limit clamping.
+      if (!reaches(combination))
+        continue;
       double distance = 0.0;
       for (std::size_t i = 0; i < joints_.size(); ++i)
       {
@@ -462,10 +551,41 @@ EAIKKinematicsPlugin::computeSolutions(const geometry_msgs::msg::Pose& ik_pose,
   }
 
   std::sort(sorted.begin(), sorted.end(), [](const auto& lhs, const auto& rhs) { return lhs.first < rhs.first; });
+  // Equal L1 costs are common on a singular family. Break numerical ties by L2
+  // without using a non-transitive epsilon comparator in std::sort.
+  if (expanded)
+  {
+    const auto squared_distance = [&](const std::vector<double>& q) {
+      double sum = 0.0;
+      for (std::size_t i = 0; i < joints_.size(); ++i)
+      {
+        const double d = joints_[i]->distance(&q[i], &ik_seed_state[i]);
+        sum += d * d;
+      }
+      return sum;
+    };
+    for (auto first = sorted.begin(); first != sorted.end();)
+    {
+      auto last = first + 1;
+      while (last != sorted.end() && last->first - first->first <= detail::kProjectionEpsilon)
+        ++last;
+      std::stable_sort(first, last, [&](const auto& a, const auto& b) {
+        return squared_distance(a.second) < squared_distance(b.second);
+      });
+      first = last;
+    }
+  }
   std::vector<std::vector<double>> solutions;
   solutions.reserve(sorted.size());
   for (auto& [distance, solution] : sorted)
   {
+    if (expanded && std::any_of(solutions.begin(), solutions.end(), [&](const auto& previous) {
+          for (std::size_t i = 0; i < joints_.size(); ++i)
+            if (joints_[i]->distance(&solution[i], &previous[i]) > detail::kProjectionEpsilon)
+              return false;
+          return true;
+        }))
+      continue;
     solutions.push_back(std::move(solution));
   }
   return solutions;
